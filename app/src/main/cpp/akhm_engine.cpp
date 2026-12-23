@@ -85,13 +85,11 @@ Java_com_akhm_app_AkhmEngine_nativeLoad(
     free_locked();
 
     const std::string model_path = jstring_to_std(env, jmodel_path);
-    LOGI("Loading model (no mmap): %s", model_path.c_str());
+    LOGI("Loading model from private storage: %s", model_path.c_str());
 
     llama_backend_init();
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.use_mmap = false;   // Critical: prevents Android FUSE / storage SIGSEGV
-    mparams.use_mlock = false;
     mparams.n_gpu_layers = 0;
 
     llama_model* model = llama_model_load_from_file(model_path.c_str(), mparams);
@@ -161,7 +159,6 @@ Java_com_akhm_app_AkhmEngine_nativeGenerate(
 
     g_engine.stop_flag.store(false);
 
-    // Clear previous KV/state so each turn evaluates the full clean prompt deterministically
     llama_memory_clear(llama_get_memory(g_engine.ctx), true);
 
     const std::string prompt = jstring_to_std(env, jprompt);
@@ -185,14 +182,12 @@ Java_com_akhm_app_AkhmEngine_nativeGenerate(
     }
     tokens.resize(static_cast<size_t>(n_prompt));
 
-    // Keep within context window
     const int max_ctx_prompt = g_engine.n_ctx - 64;
     if (static_cast<int>(tokens.size()) > max_ctx_prompt) {
         const size_t drop = tokens.size() - static_cast<size_t>(max_ctx_prompt);
         tokens.erase(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(drop));
     }
 
-    // Prefill prompt in chunks of 512
     const int n_chunk = 512;
     for (int i = 0; i < static_cast<int>(tokens.size()); i += n_chunk) {
         if (g_engine.stop_flag.load()) return 0.0f;
@@ -204,10 +199,18 @@ Java_com_akhm_app_AkhmEngine_nativeGenerate(
         }
     }
 
-    // Build sampler matching user config: repeat_penalty, top_k, temp
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
-    llama_sampler_chain_add(smpl, llama_sampler_init_penalties(64, g_engine.repeat_penalty, 0.0f, 0.0f));
+    llama_sampler_chain_add(
+        smpl,
+        llama_sampler_init_penalties(
+            llama_vocab_n_tokens(g_engine.vocab),
+            64,
+            g_engine.repeat_penalty,
+            0.0f,
+            0.0f
+        )
+    );
     llama_sampler_chain_add(smpl, llama_sampler_init_top_k(g_engine.top_k));
     llama_sampler_chain_add(smpl, llama_sampler_init_temp(g_engine.temp));
     llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
